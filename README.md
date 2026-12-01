@@ -99,6 +99,17 @@ TRUNCATE quests CASCADE;                                 -- ERROR (GSV01)
 
 `ai/ai-gm.json` contains the system prompt (user profile, 9 hard rules covering duration, sandboxing, legality, factual accuracy, math correctness and tone), a user-message template, and a strict JSON Schema. `POST /api/gm/generate` sends it to Claude with structured outputs (`output_config.format: json_schema`), so responses always match the schema the frontend renders. Server-side refusal fallback is enabled (`fallbacks: "default"`), so a declined security-flavoured drill is retried on a fallback model in the same call. If the model still declines, the app falls back to the offline GM.
 
+## Free hosting
+
+The app is a static site (`npm run build` → `dist/`), so any free static host works. Asset paths are relative, so it also works under a sub-path.
+
+- **Cloudflare Pages / Netlify / Vercel** (free, and they deploy from a **private** repo): sign in with GitHub, import this repo, build command `npm run build`, output directory `dist`.
+- **GitHub Pages**: `.github/workflows/deploy-pages.yml` builds and deploys on every push. One-time setup: Settings → Pages → Source → **GitHub Actions**. On a free GitHub plan, Pages only works for **public** repos, and making the repo public exposes all the code and personal habit content in it.
+
+## Where your progress lives
+
+No account or sign-in. Progress is saved in your browser's storage on that device, and the app asks the browser to keep it permanently. It's lost only if you clear site data, use a private window, or switch browser/device. Use **Backup** (footer) to download a `.json` file and **Restore** to load it on another browser or device; the button turns gold when your last backup is over 7 days old. Uploaded music files are not included in backups.
+
 ## Scripts
 
 | Command | What it does |

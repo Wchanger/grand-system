@@ -816,7 +816,7 @@ const looksLikeVideoUrl = (url: string) => /\.(mp4|webm|mov|m4v|ogv)(\?|#|$)/i.t
 function systemNotify(title: string, body: string) {
   if (typeof window === "undefined" || !("Notification" in window) || Notification.permission !== "granted") return;
   try {
-    new Notification(title, { body, icon: "/favicon.svg", tag: "grand-system", requireInteraction: true });
+    new Notification(title, { body, icon: "./favicon.svg", tag: "grand-system", requireInteraction: true });
   } catch {
     /* some mobile browsers only allow notifications via a service worker */
   }
@@ -1413,6 +1413,11 @@ export default function App() {
   sfx.enabled = state.soundOn;
 
   /* ---------- persistence ---------- */
+  // Ask the browser to keep this site's storage even under disk pressure.
+  useEffect(() => {
+    void navigator.storage?.persist?.().catch(() => undefined);
+  }, []);
+
   useEffect(() => {
     try {
       localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
@@ -1954,6 +1959,51 @@ export default function App() {
 
   const activeMedia = state.media.find((m) => m.id === activeMediaId) ?? null;
 
+  /* ---------- backup / restore ---------- */
+  const backupInputRef = useRef<HTMLInputElement>(null);
+
+  const exportBackup = useCallback(() => {
+    const data = { app: "grand-system", exportedAt: NOW_ISO(), state: stateRef.current };
+    const blob = new Blob([JSON.stringify(data, null, 2)], { type: "application/json" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = `grand-system-backup-${dateKey()}.json`;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+    try {
+      localStorage.setItem("grand-system:last-backup", NOW_ISO());
+    } catch {
+      /* ignore */
+    }
+    toast("Backup saved to your Downloads. Keep it somewhere safe (iCloud / Google Drive).", "success");
+  }, [toast]);
+
+  const importBackup = useCallback(
+    async (file: File) => {
+      try {
+        const parsed = JSON.parse(await file.text()) as { app?: string; state?: Partial<AppState> };
+        if (parsed.app !== "grand-system" || !parsed.state?.player) throw new Error("not a Grand System backup");
+        commit(hydrate(parsed.state));
+        toast(`Progress restored: Level ${parsed.state.player.level ?? 1}.`, "success");
+      } catch {
+        toast("That file isn't a valid Grand System backup.", "error");
+      }
+    },
+    [commit, toast],
+  );
+
+  const [lastBackup] = useState<string | null>(() => {
+    try {
+      return localStorage.getItem("grand-system:last-backup");
+    } catch {
+      return null;
+    }
+  });
+  const backupStale = !lastBackup || Date.now() - new Date(lastBackup).getTime() > 7 * 86_400_000;
+
   /* ---------- render ---------- */
   return (
     <div className="min-h-screen pb-10 font-sans text-slate-200">
@@ -2110,7 +2160,27 @@ export default function App() {
             <b className="font-mono uppercase tracking-wider text-emerald-neon">Unbreakable Mac Protocol</b> — every hack/dev quest runs in a UTM VM (snapshot first), a
             disposable Docker container, or a browser lab. Never touch host macOS system files.
           </span>
-          <span className="font-mono text-[10px] uppercase tracking-widest text-slate-500">{remote.enabled ? "Synced · PostgreSQL API" : "Offline · localStorage"}</span>
+          <div className="flex flex-wrap items-center gap-2">
+            <span className="font-mono text-[10px] uppercase tracking-widest text-slate-500">{remote.enabled ? "Synced · PostgreSQL API" : "Saved in this browser"}</span>
+            <button onClick={exportBackup} className={backupStale ? "btn-gold" : "btn-ghost"} title={lastBackup ? `Last backup ${fmtDateTime(lastBackup)}` : "No backup yet"}>
+              <Save size={13} /> {backupStale ? "Backup Progress" : "Backup"}
+            </button>
+            <button onClick={() => backupInputRef.current?.click()} className="btn-ghost">
+              <Upload size={13} /> Restore
+            </button>
+            <input
+              ref={backupInputRef}
+              type="file"
+              accept="application/json,.json"
+              className="sr-only"
+              aria-label="Restore backup file"
+              onChange={(e) => {
+                const f = e.target.files?.[0];
+                if (f) void importBackup(f);
+                e.target.value = "";
+              }}
+            />
+          </div>
         </div>
       </footer>
 
