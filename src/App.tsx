@@ -19,7 +19,22 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent, type ReactNode } from "react";
 import { AnimatePresence, motion } from "framer-motion";
 import {
+  cloudConfigured,
+  deleteCloudState,
+  loadCloudState,
+  onCloudUser,
+  saveCloudState,
+  signInWithGoogle,
+  signOutCloud,
+  type CloudUser,
+} from "./cloud";
+import {
   Activity,
+  Cloud,
+  CloudOff,
+  LogIn,
+  LogOut,
+  User,
   AlertTriangle,
   Bell,
   BellOff,
@@ -183,6 +198,12 @@ interface AppState {
   lastAlertKey: string;
   alertsEnabled: boolean;
   soundOn: boolean;
+  profile: Profile;
+}
+
+interface Profile {
+  name: string; // display name chosen at onboarding
+  onboarded: boolean;
 }
 
 interface GMQuest {
@@ -775,6 +796,15 @@ const fmtTime = (iso: string) => new Date(iso).toLocaleTimeString([], { hour: "2
 const fmtDateTime = (iso: string) =>
   new Date(iso).toLocaleString([], { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" });
 
+/** Display names: 2–24 letters/numbers/spaces/._- ; returns null when invalid. */
+const cleanName = (raw: string): string | null => {
+  const n = raw.replace(/\s+/g, " ").trim();
+  return /^[\p{L}\p{N} ._-]{2,24}$/u.test(n) ? n : null;
+};
+const LINKED_UID_KEY = "grand-system:linked-uid";
+const LOCAL_UPDATED_KEY = "grand-system:local-updated-at";
+const hasProgress = (s: AppState) => s.player.totalXp > 0 || s.penalties.length > 0 || s.deposits.length > 0;
+
 const xpToNext = (level: number) => 100 + (level - 1) * 40;
 function rankFor(level: number): RankLetter {
   if (level >= 50) return "S";
@@ -1178,6 +1208,7 @@ function defaultState(): AppState {
     lastAlertKey: "",
     alertsEnabled: true,
     soundOn: true,
+    profile: { name: "", onboarded: false },
   };
 }
 
@@ -1192,6 +1223,10 @@ function hydrate(raw: Partial<AppState> | null): AppState {
     ...raw,
     version: 1,
     player: { ...def.player, ...(raw.player ?? {}), handle: HANDLE },
+    profile: {
+      name: cleanName(raw.profile?.name ?? "") ?? "",
+      onboarded: raw.profile?.onboarded === true && Boolean(cleanName(raw.profile?.name ?? "")),
+    },
     quests: [...CANON_QUESTS, ...side],
     media: [...BUILTIN_MEDIA, ...userMedia],
     completions: raw.completions ?? {},
@@ -1421,6 +1456,7 @@ export default function App() {
   useEffect(() => {
     try {
       localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
+      localStorage.setItem(LOCAL_UPDATED_KEY, String(Date.now()));
     } catch {
       /* quota / private mode — app keeps running in memory */
     }
@@ -1959,6 +1995,159 @@ export default function App() {
 
   const activeMedia = state.media.find((m) => m.id === activeMediaId) ?? null;
 
+  /* ---------- Google sign-in + cloud sync ---------- */
+  const [cloudUser, setCloudUser] = useState<CloudUser | null>(null);
+  const [authReady, setAuthReady] = useState(!cloudConfigured);
+  const [syncReady, setSyncReady] = useState(false);
+  const [syncStatus, setSyncStatus] = useState<"idle" | "saving" | "saved" | "error">("idle");
+  const [conflict, setConflict] = useState<{ uid: string; cloud: AppState } | null>(null);
+  const [accountOpen, setAccountOpen] = useState(false);
+  const [signingIn, setSigningIn] = useState(false);
+
+  /** Decide whose progress wins when a Google account appears on this device. */
+  const reconcile = useCallback(
+    async (user: CloudUser) => {
+      setSyncReady(false);
+      try {
+        const doc = await loadCloudState(user.uid);
+        const local = stateRef.current;
+        let linked: string | null = null;
+        let localUpdated = 0;
+        try {
+          linked = localStorage.getItem(LINKED_UID_KEY);
+          localUpdated = Number(localStorage.getItem(LOCAL_UPDATED_KEY) ?? 0);
+        } catch {
+          /* storage blocked */
+        }
+        const cloudState = doc ? hydrate(JSON.parse(doc.stateJson) as Partial<AppState>) : null;
+        if (!cloudState) {
+          // First sign-in for this account: upload this device's progress.
+        } else if (linked === user.uid) {
+          if (doc!.clientUpdatedAt > localUpdated) commit(cloudState);
+        } else if (!hasProgress(local)) {
+          commit(cloudState);
+        } else {
+          setConflict({ uid: user.uid, cloud: cloudState });
+          return; // wait for the player's choice
+        }
+        try {
+          localStorage.setItem(LINKED_UID_KEY, user.uid);
+        } catch {
+          /* ignore */
+        }
+        setSyncReady(true);
+      } catch (e) {
+        console.warn("[cloud] load failed", e);
+        setSyncStatus("error");
+        toast("Couldn't reach cloud save. Progress stays on this device and will sync when it can.", "warn");
+        setSyncReady(true);
+      }
+    },
+    [commit, toast],
+  );
+
+  useEffect(() => {
+    if (!cloudConfigured) return;
+    return onCloudUser((u) => {
+      setCloudUser(u);
+      setAuthReady(true);
+      if (u) void reconcile(u);
+      else setSyncReady(false);
+    });
+  }, [reconcile]);
+
+  // Debounced auto-save to Firestore.
+  useEffect(() => {
+    if (!cloudUser || !syncReady) return;
+    setSyncStatus("saving");
+    const id = window.setTimeout(() => {
+      saveCloudState(cloudUser.uid, JSON.stringify(state), Date.now())
+        .then(() => setSyncStatus("saved"))
+        .catch((e: unknown) => {
+          console.warn("[cloud] save failed", e);
+          setSyncStatus("error");
+        });
+    }, 1500);
+    return () => window.clearTimeout(id);
+  }, [state, cloudUser, syncReady]);
+
+  // Retry a failed save when the connection comes back.
+  useEffect(() => {
+    const retry = () => {
+      if (syncStatus === "error") patch((s) => ({ ...s }));
+    };
+    window.addEventListener("online", retry);
+    return () => window.removeEventListener("online", retry);
+  }, [syncStatus, patch]);
+
+  const doSignIn = useCallback(async () => {
+    setSigningIn(true);
+    try {
+      const u = await signInWithGoogle();
+      if (u) toast(`Signed in as ${u.email}. Progress now syncs to your Google account.`, "success");
+    } catch (e) {
+      console.warn("[cloud] sign-in failed", e);
+      const code = (e as { code?: string }).code ?? "";
+      toast(
+        code === "auth/unauthorized-domain"
+          ? "This site isn't on the Firebase authorized-domains list yet."
+          : "Google sign-in failed. Check your connection and try again.",
+        "error",
+      );
+    } finally {
+      setSigningIn(false);
+    }
+  }, [toast]);
+
+  const doSignOut = useCallback(
+    async (wipeDevice: boolean) => {
+      try {
+        await signOutCloud();
+      } catch {
+        /* already signed out */
+      }
+      setCloudUser(null);
+      setSyncReady(false);
+      setSyncStatus("idle");
+      setAccountOpen(false);
+      try {
+        localStorage.removeItem(LINKED_UID_KEY);
+        if (wipeDevice) {
+          localStorage.removeItem(STORAGE_KEY);
+          localStorage.removeItem(TIMER_KEY);
+        }
+      } catch {
+        /* ignore */
+      }
+      if (wipeDevice) commit(defaultState());
+      toast(wipeDevice ? "Signed out and removed progress from this device." : "Signed out. Progress stays on this device.", "info");
+    },
+    [commit, toast],
+  );
+
+  const deleteCloudData = useCallback(async () => {
+    if (!cloudUser) return;
+    try {
+      setSyncReady(false);
+      await deleteCloudState(cloudUser.uid);
+      await doSignOut(false);
+      toast("Your cloud save was deleted. Local progress is kept on this device.", "info");
+    } catch {
+      toast("Couldn't delete the cloud save. Try again.", "error");
+      setSyncReady(true);
+    }
+  }, [cloudUser, doSignOut, toast]);
+
+  const setProfileName = useCallback(
+    (name: string) => {
+      const n = cleanName(name);
+      if (!n) return false;
+      patch((s) => ({ ...s, profile: { name: n, onboarded: true } }));
+      return true;
+    },
+    [patch],
+  );
+
   /* ---------- backup / restore ---------- */
   const backupInputRef = useRef<HTMLInputElement>(null);
 
@@ -2008,6 +2197,10 @@ export default function App() {
   return (
     <div className="min-h-screen pb-10 font-sans text-slate-200">
       <TopHud
+        name={state.profile.name || "Hunter"}
+        photoURL={cloudUser?.photoURL ?? ""}
+        syncLabel={!cloudUser ? "local" : syncStatus === "error" ? "error" : syncStatus === "saving" ? "saving" : "synced"}
+        onOpenAccount={() => setAccountOpen(true)}
         player={state.player}
         mode={effectiveMode}
         cleanStreak={cleanStreak}
@@ -2185,6 +2378,56 @@ export default function App() {
       </footer>
 
       {/* overlays */}
+      <AnimatePresence>
+        {authReady && (conflict || (!state.profile.onboarded && !(cloudUser && !syncReady && syncStatus !== "error"))) && (
+          <WelcomeGate
+            key="welcome"
+            cloudUser={cloudUser}
+            signingIn={signingIn}
+            onSignIn={() => void doSignIn()}
+            defaultName={state.profile.name || (cloudUser?.displayName ?? "").split(" ")[0] || ""}
+            onName={setProfileName}
+            conflict={
+              conflict
+                ? {
+                    cloudLevel: conflict.cloud.player.level,
+                    cloudGold: conflict.cloud.player.gold,
+                    localLevel: state.player.level,
+                    localGold: state.player.gold,
+                  }
+                : null
+            }
+            onResolve={(useCloud) => {
+              if (!conflict) return;
+              if (useCloud) commit(conflict.cloud);
+              try {
+                localStorage.setItem(LINKED_UID_KEY, conflict.uid);
+              } catch {
+                /* ignore */
+              }
+              setConflict(null);
+              setSyncReady(true);
+              toast(useCloud ? "Loaded your cloud progress." : "Kept this device's progress and uploaded it.", "success");
+            }}
+          />
+        )}
+      </AnimatePresence>
+      <AnimatePresence>
+        {accountOpen && (
+          <AccountModal
+            name={state.profile.name}
+            cloudUser={cloudUser}
+            syncStatus={syncStatus}
+            signingIn={signingIn}
+            onClose={() => setAccountOpen(false)}
+            onRename={setProfileName}
+            onSignIn={() => void doSignIn()}
+            onSignOut={(wipe) => void doSignOut(wipe)}
+            onDeleteCloud={() => void deleteCloudData()}
+            onBackup={exportBackup}
+          />
+        )}
+      </AnimatePresence>
       <Toasts toasts={toasts} />
       <AnimatePresence>{levelUp && <LevelUpOverlay info={levelUp} onDone={() => setLevelUp(null)} />}</AnimatePresence>
       <AnimatePresence>
@@ -2219,6 +2462,10 @@ export default function App() {
  * ========================================================================== */
 
 function TopHud(props: {
+  name: string;
+  photoURL: string;
+  syncLabel: "local" | "saving" | "synced" | "error";
+  onOpenAccount: () => void;
   player: Player;
   mode: Mode;
   cleanStreak: number;
@@ -2241,7 +2488,11 @@ function TopHud(props: {
       <div className="mx-auto max-w-[1680px] px-4 py-2.5">
         <div className="grid grid-cols-[minmax(0,1fr)_auto] items-center gap-x-3 gap-y-2 lg:grid-cols-[auto_1fr_auto] lg:gap-x-4">
           {/* identity */}
-          <div className="flex min-w-0 items-center gap-3">
+          <button
+            onClick={props.onOpenAccount}
+            className="flex min-w-0 items-center gap-3 rounded-lg text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-neon/70"
+            aria-label="Open account"
+          >
             <div className="relative grid h-9 w-9 shrink-0 place-items-center sm:h-11 sm:w-11">
               <svg viewBox="0 0 48 48" className="absolute inset-0 h-full w-full" aria-hidden>
                 <path d="M24 2 44 13v22L24 46 4 35V13z" fill="rgba(0,240,255,.08)" stroke={NEON.cyan} strokeWidth="2" />
@@ -2250,12 +2501,27 @@ function TopHud(props: {
             </div>
             <div className="min-w-0">
               <div className="flex items-center gap-2">
-                <span className="truncate font-display text-base font-bold tracking-wide text-white">{p.handle}</span>
+                <span className="truncate font-display text-base font-bold tracking-wide text-white">{props.name}</span>
                 <span className={`shrink-0 whitespace-nowrap rounded-md border px-1.5 py-0.5 font-mono text-[10px] font-extrabold tracking-widest ${RANK_STYLE[rank]}`}>{rank}-RANK</span>
               </div>
-              <div className="hidden font-mono text-[10px] uppercase tracking-[0.25em] text-cyan-neon/80 sm:block">Grand System · World-Seeker</div>
+              <div className="flex items-center gap-1 font-mono text-[10px] uppercase tracking-[0.2em] text-slate-400">
+                {props.photoURL ? <img src={props.photoURL} alt="" referrerPolicy="no-referrer" className="h-3.5 w-3.5 rounded-full" /> : null}
+                {props.syncLabel === "local" ? (
+                  <>
+                    <CloudOff size={11} /> <span className="hidden sm:inline">This device</span>
+                  </>
+                ) : props.syncLabel === "error" ? (
+                  <span className="flex items-center gap-1 text-gold-neon">
+                    <CloudOff size={11} /> <span className="hidden sm:inline">Sync paused</span>
+                  </span>
+                ) : (
+                  <span className="flex items-center gap-1 text-emerald-neon">
+                    <Cloud size={11} /> <span className="hidden sm:inline">{props.syncLabel === "saving" ? "Saving…" : "Synced"}</span>
+                  </span>
+                )}
+              </div>
             </div>
-          </div>
+          </button>
 
           {/* controls (top-right on mobile) */}
           <div className="flex items-center justify-end gap-2 lg:order-3">
@@ -3955,5 +4221,248 @@ function Toasts({ toasts }: { toasts: ToastMsg[] }) {
         ))}
       </AnimatePresence>
     </div>
+  );
+}
+
+/* ============================================================================
+ * 14. ACCOUNT — WELCOME GATE (sign-in + name) AND ACCOUNT MODAL
+ * ========================================================================== */
+
+function GoogleMark() {
+  return (
+    <svg viewBox="0 0 48 48" width="18" height="18" aria-hidden>
+      <path fill="#FFC107" d="M43.6 20.5H42V20H24v8h11.3C33.7 32.7 29.2 36 24 36c-6.6 0-12-5.4-12-12s5.4-12 12-12c3.1 0 5.8 1.2 7.9 3.1l5.7-5.7C34.1 6.1 29.3 4 24 4 12.9 4 4 12.9 4 24s8.9 20 20 20 20-8.9 20-20c0-1.3-.1-2.4-.4-3.5z" />
+      <path fill="#FF3D00" d="m6.3 14.7 6.6 4.8C14.7 15.1 19 12 24 12c3.1 0 5.8 1.2 7.9 3.1l5.7-5.7C34.1 6.1 29.3 4 24 4 16.3 4 9.7 8.3 6.3 14.7z" />
+      <path fill="#4CAF50" d="M24 44c5.2 0 9.9-2 13.4-5.2l-6.2-5.2C29.2 35.1 26.7 36 24 36c-5.2 0-9.6-3.3-11.3-8l-6.5 5C9.5 39.6 16.2 44 24 44z" />
+      <path fill="#1976D2" d="M43.6 20.5H42V20H24v8h11.3c-.8 2.2-2.2 4.2-4.1 5.6l6.2 5.2C37 39.2 44 34 44 24c0-1.3-.1-2.4-.4-3.5z" />
+    </svg>
+  );
+}
+
+function GoogleButton({ onClick, busy }: { onClick: () => void; busy: boolean }) {
+  return (
+    <button
+      onClick={onClick}
+      disabled={busy}
+      className="flex w-full items-center justify-center gap-3 rounded-lg bg-white px-4 py-3 text-sm font-semibold text-slate-800 transition hover:bg-slate-100 disabled:opacity-60 focus:outline-none focus-visible:ring-2 focus-visible:ring-cyan-neon"
+    >
+      <GoogleMark /> {busy ? "Opening Google…" : "Sign in with Google"}
+    </button>
+  );
+}
+
+function NameForm({ defaultName, onName, cta }: { defaultName: string; onName: (n: string) => boolean; cta: string }) {
+  const [name, setName] = useState(defaultName);
+  const [err, setErr] = useState("");
+  return (
+    <form
+      onSubmit={(e) => {
+        e.preventDefault();
+        if (!onName(name)) setErr("Use 2–24 letters, numbers, spaces, dots, dashes or underscores.");
+      }}
+      className="space-y-2"
+    >
+      <label htmlFor="hunter-name" className="hud-label block">
+        What should the System call you?
+      </label>
+      <input
+        id="hunter-name"
+        className="input font-display text-lg"
+        value={name}
+        onChange={(e) => {
+          setName(e.target.value);
+          setErr("");
+        }}
+        placeholder="e.g. Zoro"
+        maxLength={24}
+        autoComplete="nickname"
+        autoFocus
+      />
+      {err && <p className="text-xs text-crimson-neon">{err}</p>}
+      <button type="submit" className="btn-cyan w-full py-3" disabled={!name.trim()}>
+        <Zap size={14} /> {cta}
+      </button>
+    </form>
+  );
+}
+
+function WelcomeGate(props: {
+  cloudUser: CloudUser | null;
+  signingIn: boolean;
+  onSignIn: () => void;
+  defaultName: string;
+  onName: (n: string) => boolean;
+  conflict: { cloudLevel: number; cloudGold: number; localLevel: number; localGold: number } | null;
+  onResolve: (useCloud: boolean) => void;
+}) {
+  const [localChosen, setLocalChosen] = useState(false);
+  const step: "conflict" | "choose" | "name" = props.conflict ? "conflict" : props.cloudUser || localChosen || !cloudConfigured ? "name" : "choose";
+
+  return (
+    <motion.div
+      className="fixed inset-0 z-[80] grid place-items-center overflow-y-auto bg-obsidian/95 p-4 backdrop-blur"
+      initial={{ opacity: 0 }}
+      animate={{ opacity: 1 }}
+      exit={{ opacity: 0 }}
+      role="dialog"
+      aria-modal="true"
+      aria-label="Welcome"
+    >
+      <motion.div initial={{ y: 20, scale: 0.96 }} animate={{ y: 0, scale: 1 }} className="w-full max-w-md rounded-2xl border border-cyan-neon/40 bg-slate-950/95 p-6 shadow-glow-cyan">
+        <div className="mb-5 text-center">
+          <div className="font-mono text-[10px] uppercase tracking-[0.35em] text-cyan-neon">[ System Notification ]</div>
+          <h1 className="mt-2 font-display text-2xl font-bold text-white">You have been chosen as a Player.</h1>
+          <p className="mt-2 text-sm text-slate-400">GRAND SYSTEM: World-Seeker Protocol</p>
+        </div>
+
+        {step === "choose" && (
+          <div className="space-y-3">
+            <GoogleButton onClick={props.onSignIn} busy={props.signingIn} />
+            <p className="text-center text-[11px] text-slate-500">Saves your progress to your Google account so it's safe across devices.</p>
+            <div className="flex items-center gap-3 py-1 text-[10px] uppercase tracking-widest text-slate-600">
+              <span className="h-px flex-1 bg-slate-800" /> or <span className="h-px flex-1 bg-slate-800" />
+            </div>
+            <button onClick={() => setLocalChosen(true)} className="btn-ghost w-full py-3">
+              <User size={14} /> Continue on this device only
+            </button>
+          </div>
+        )}
+
+        {step === "name" && (
+          <div className="space-y-4">
+            {props.cloudUser && (
+              <div className="flex items-center gap-2 rounded-lg border border-emerald-neon/30 bg-emerald-neon/5 px-3 py-2 text-xs text-emerald-neon">
+                <Cloud size={14} /> Signed in as {props.cloudUser.email}
+              </div>
+            )}
+            <NameForm defaultName={props.defaultName} onName={props.onName} cta="Arise" />
+          </div>
+        )}
+
+        {step === "conflict" && props.conflict && (
+          <div className="space-y-3">
+            <p className="text-sm text-slate-300">This Google account already has saved progress, and this device has different progress. Which one do you want to keep?</p>
+            <div className="grid grid-cols-2 gap-2">
+              <button onClick={() => props.onResolve(true)} className="rounded-xl border border-emerald-neon/40 bg-emerald-neon/5 p-3 text-left hover:bg-emerald-neon/10">
+                <div className="hud-label text-emerald-neon">Cloud save</div>
+                <div className="font-mono text-lg font-bold text-white">Lv {props.conflict.cloudLevel}</div>
+                <div className="font-mono text-xs text-gold-neon">{props.conflict.cloudGold} Gold</div>
+              </button>
+              <button onClick={() => props.onResolve(false)} className="rounded-xl border border-cyan-neon/40 bg-cyan-neon/5 p-3 text-left hover:bg-cyan-neon/10">
+                <div className="hud-label text-cyan-neon">This device</div>
+                <div className="font-mono text-lg font-bold text-white">Lv {props.conflict.localLevel}</div>
+                <div className="font-mono text-xs text-gold-neon">{props.conflict.localGold} Gold</div>
+              </button>
+            </div>
+            <p className="text-[11px] text-slate-500">The one you don't pick is replaced. Download a backup first if you're unsure.</p>
+          </div>
+        )}
+      </motion.div>
+    </motion.div>
+  );
+}
+
+function AccountModal(props: {
+  name: string;
+  cloudUser: CloudUser | null;
+  syncStatus: "idle" | "saving" | "saved" | "error";
+  signingIn: boolean;
+  onClose: () => void;
+  onRename: (n: string) => boolean;
+  onSignIn: () => void;
+  onSignOut: (wipeDevice: boolean) => void;
+  onDeleteCloud: () => void;
+  onBackup: () => void;
+}) {
+  const [confirm, setConfirm] = useState<"signout" | "delete" | null>(null);
+  const [renamed, setRenamed] = useState(false);
+  const u = props.cloudUser;
+  return (
+    <Modal onClose={props.onClose} label="Account">
+      <motion.div initial={{ scale: 0.94, opacity: 0 }} animate={{ scale: 1, opacity: 1 }} exit={{ scale: 0.96, opacity: 0 }} className="w-full max-w-md overflow-hidden rounded-2xl border border-cyan-neon/40 bg-slate-950/95 shadow-glow-cyan">
+        <div className="flex items-center justify-between border-b border-slate-800 px-5 py-4">
+          <span className="flex items-center gap-2 font-display text-sm font-bold uppercase tracking-[0.2em] text-cyan-neon">
+            <User size={16} /> Player Account
+          </span>
+          <button onClick={props.onClose} className="text-slate-400 hover:text-white" aria-label="Close">
+            <X size={18} />
+          </button>
+        </div>
+        <div className="space-y-5 p-5">
+          <div>
+            <NameForm
+              key={props.name}
+              defaultName={props.name}
+              onName={(n) => {
+                const ok = props.onRename(n);
+                if (ok) setRenamed(true);
+                return ok;
+              }}
+              cta="Save Name"
+            />
+            {renamed && <p className="mt-1 text-xs text-emerald-neon">Name updated.</p>}
+          </div>
+
+          <div className="rounded-xl border border-slate-800 bg-slate-900/60 p-4">
+            {u ? (
+              <div className="space-y-3">
+                <div className="flex items-center gap-3">
+                  {u.photoURL ? <img src={u.photoURL} alt="" referrerPolicy="no-referrer" className="h-10 w-10 rounded-full" /> : <User size={28} />}
+                  <div className="min-w-0">
+                    <div className="truncate text-sm font-semibold text-white">{u.displayName || "Google account"}</div>
+                    <div className="truncate text-xs text-slate-400">{u.email}</div>
+                  </div>
+                </div>
+                <div className={`flex items-center gap-1.5 text-xs ${props.syncStatus === "error" ? "text-gold-neon" : "text-emerald-neon"}`}>
+                  {props.syncStatus === "error" ? <CloudOff size={13} /> : <Cloud size={13} />}
+                  {props.syncStatus === "error" ? "Sync paused (offline?). It will retry automatically." : props.syncStatus === "saving" ? "Saving…" : "Progress synced to your Google account."}
+                </div>
+                {confirm === "signout" ? (
+                  <div className="space-y-2 rounded-lg border border-slate-700 p-3">
+                    <p className="text-xs text-slate-300">Keep a copy of your progress on this device after signing out?</p>
+                    <div className="grid grid-cols-2 gap-2">
+                      <button onClick={() => props.onSignOut(false)} className="btn-ghost">Keep copy</button>
+                      <button onClick={() => props.onSignOut(true)} className="btn-crimson">Remove from device</button>
+                    </div>
+                    <p className="text-[10px] text-slate-500">On a shared computer, choose “Remove from device”. Your cloud save stays safe.</p>
+                  </div>
+                ) : confirm === "delete" ? (
+                  <div className="space-y-2 rounded-lg border border-crimson-neon/40 p-3">
+                    <p className="text-xs text-slate-300">Permanently delete your cloud save? This can't be undone. Progress on this device is kept.</p>
+                    <div className="grid grid-cols-2 gap-2">
+                      <button onClick={() => setConfirm(null)} className="btn-ghost">Cancel</button>
+                      <button onClick={props.onDeleteCloud} className="btn-crimson">Delete cloud save</button>
+                    </div>
+                  </div>
+                ) : (
+                  <div className="grid grid-cols-2 gap-2">
+                    <button onClick={() => setConfirm("signout")} className="btn-ghost">
+                      <LogOut size={13} /> Sign out
+                    </button>
+                    <button onClick={() => setConfirm("delete")} className="btn-crimson">
+                      <Trash2 size={13} /> Delete cloud save
+                    </button>
+                  </div>
+                )}
+              </div>
+            ) : cloudConfigured ? (
+              <div className="space-y-2">
+                <p className="text-xs text-slate-400">Progress is saved only in this browser. Sign in to keep it safe in your Google account and use it on other devices.</p>
+                <GoogleButton onClick={props.onSignIn} busy={props.signingIn} />
+              </div>
+            ) : (
+              <p className="flex items-start gap-2 text-xs text-slate-400">
+                <LogIn size={14} className="mt-0.5 shrink-0" /> Google sign-in isn't set up on this site yet. Progress is saved in this browser; use Backup to keep a copy.
+              </p>
+            )}
+          </div>
+
+          <button onClick={props.onBackup} className="btn-gold w-full">
+            <Save size={13} /> Download Backup File
+          </button>
+          <p className="text-center text-[10px] text-slate-500">Only your progress is stored. No passwords, no data sharing. Each account can read only its own save.</p>
+        </div>
+      </motion.div>
+    </Modal>
   );
 }

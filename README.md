@@ -99,16 +99,47 @@ TRUNCATE quests CASCADE;                                 -- ERROR (GSV01)
 
 `ai/ai-gm.json` contains the system prompt (user profile, 9 hard rules covering duration, sandboxing, legality, factual accuracy, math correctness and tone), a user-message template, and a strict JSON Schema. `POST /api/gm/generate` sends it to Claude with structured outputs (`output_config.format: json_schema`), so responses always match the schema the frontend renders. Server-side refusal fallback is enabled (`fallbacks: "default"`), so a declined security-flavoured drill is retried on a fallback model in the same call. If the model still declines, the app falls back to the offline GM.
 
-## Free hosting
+## Hosting on GitHub Pages
 
-The app is a static site (`npm run build` → `dist/`), so any free static host works. Asset paths are relative, so it also works under a sub-path.
+`.github/workflows/deploy-pages.yml` builds and deploys on every push to `main`.
 
-- **Cloudflare Pages / Netlify / Vercel** (free, and they deploy from a **private** repo): sign in with GitHub, import this repo, build command `npm run build`, output directory `dist`.
-- **GitHub Pages**: `.github/workflows/deploy-pages.yml` builds and deploys on every push. One-time setup: Settings → Pages → Source → **GitHub Actions**. On a free GitHub plan, Pages only works for **public** repos, and making the repo public exposes all the code and personal habit content in it.
+1. **Settings → General → Danger Zone → Change visibility → Public** (free GitHub plans only serve Pages from public repos).
+2. **Settings → Pages → Build and deployment → Source: GitHub Actions**.
+3. **Actions** tab → *Deploy to GitHub Pages* → **Run workflow** (or push any commit).
+
+The site is then live at `https://wchanger.github.io/grand-system/`.
+
+## Google sign-in + cloud save (Firebase, free)
+
+Without this setup the app still works: progress is saved in the browser, and players are asked for a name on first visit.
+
+1. Go to https://console.firebase.google.com → **Add project** (Google Analytics not needed).
+2. **Build → Authentication → Get started → Sign-in method → Google → Enable**, pick a support email, **Save**.
+3. **Authentication → Settings → Authorized domains → Add domain**: `wchanger.github.io`.
+4. **Build → Firestore Database → Create database** (production mode, any region close to you, e.g. `asia-south1`).
+5. **Firestore → Rules**: paste the contents of [`firestore.rules`](firestore.rules) → **Publish**.
+6. **Project settings (gear) → Your apps → Web (`</>`)** → register an app → copy `apiKey`, `authDomain`, `projectId`, `appId`.
+7. On GitHub: **Settings → Secrets and variables → Actions → Variables tab → New repository variable**, add:
+   `VITE_FIREBASE_API_KEY`, `VITE_FIREBASE_AUTH_DOMAIN`, `VITE_FIREBASE_PROJECT_ID`, `VITE_FIREBASE_APP_ID`.
+8. Re-run the deploy workflow. The welcome screen now shows **Sign in with Google**.
+
+These four values are a public web config by design (they end up in the page). What keeps data safe is below.
+
+## Security
+
+- **Each account sees only its own save.** `firestore.rules` allows `users/{uid}` to be read or written only by the signed-in Google user with that uid; every other path is denied, listing is denied, and writes are checked for exact shape, type and size (< 900 KB).
+- **Only Google sign-in** is accepted, and only from domains on Firebase's authorized list.
+- **No passwords or tokens are stored by the app.** Firebase handles the Google session. The save contains game progress and the name you chose; your email and photo are shown in the UI but not written to the save.
+- **Content-Security-Policy** is added to production builds: scripts only from this site and Google's sign-in hosts, no plugins/objects, restricted frames (YouTube + Google sign-in), restricted form targets.
+- **No HTML injection paths:** all user text (quest titles, names, media titles) is rendered as text by React; names are validated (2–24 letters/numbers/spaces/._-).
+- **Sign out on shared computers:** the account menu offers *Remove from device*, which clears local progress; your cloud save stays.
+- **Delete cloud save** in the account menu permanently removes your data from Firestore.
 
 ## Where your progress lives
 
-No account or sign-in. Progress is saved in your browser's storage on that device, and the app asks the browser to keep it permanently. It's lost only if you clear site data, use a private window, or switch browser/device. Use **Backup** (footer) to download a `.json` file and **Restore** to load it on another browser or device; the button turns gold when your last backup is over 7 days old. Uploaded music files are not included in backups.
+Signed in: in your Google account (Firestore) and cached in the browser; it syncs automatically about 1.5 seconds after each change and retries when you come back online. If you sign in on a device that already has different progress, you choose which one to keep.
+
+Not signed in: only in this browser's storage. Use **Backup** (footer or account menu) to download a `.json` file and **Restore** to load it anywhere. Uploaded music files stay on the device and aren't synced or backed up.
 
 ## Scripts
 
