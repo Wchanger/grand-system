@@ -1,0 +1,191 @@
+// =============================================================================
+//  GRAND SYSTEM: WORLD-SEEKER PROTOCOL — Prisma schema (mirrors db/schema.sql)
+//
+//  The source of truth is db/schema.sql: it contains the immutability trigger,
+//  the shop-gate trigger, CHECK constraints and seed data, which Prisma cannot
+//  express. Workflow:
+//    psql "$DATABASE_URL" -f db/schema.sql
+//    npx prisma generate --schema db/schema.prisma
+//  (Or `npx prisma db pull` to re-introspect after schema changes.)
+//  Editing or deleting a locked quest through Prisma throws a
+//  PrismaClientUnknownRequestError / KnownRequestError carrying SQLSTATE GSV01.
+// =============================================================================
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+model Player {
+  id            String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  handle        String    @unique
+  level         Int       @default(1)
+  xp            Int       @default(0)
+  totalXp       Int       @default(0) @map("total_xp")
+  hp            Int       @default(100)
+  gold          Int       @default(50)
+  rank          String?   @default(dbgenerated()) // generated column (read-only)
+  travelFundNpr Decimal   @default(0) @map("travel_fund_npr") @db.Decimal(14, 2)
+  travelGoalNpr Decimal   @default(400000) @map("travel_goal_npr") @db.Decimal(14, 2)
+  usdRate       Decimal   @default(138) @map("usd_rate") @db.Decimal(10, 4)
+  mode          String    @default("pocket")
+  modeAuto      Boolean   @default(true) @map("mode_auto")
+  cleanSince    DateTime  @default(dbgenerated("CURRENT_DATE")) @map("clean_since") @db.Date
+  taperStart    DateTime  @default(dbgenerated("CURRENT_DATE")) @map("taper_start") @db.Date
+  timezone      String    @default("Asia/Kathmandu")
+  createdAt     DateTime  @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt     DateTime  @default(now()) @map("updated_at") @db.Timestamptz(6)
+
+  quests      Quest[]
+  completions QuestCompletion[]
+  penalties   Penalty[]
+  purchases   Purchase[]
+  media       MotivationMedia[]
+  deposits    TravelDeposit[]
+
+  @@map("players")
+}
+
+model Quest {
+  id          String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  playerId    String   @map("player_id") @db.Uuid
+  slug        String
+  title       String
+  description String   @default("")
+  category    String   @default("custom")
+  xp          Int
+  gold        Int
+  durationMin Int      @map("duration_min")
+  isLocked    Boolean  @default(false) @map("is_locked")
+  schedule    String   @default("daily")
+  steps       String[] @default([])
+  createdAt   DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt   DateTime @default(now()) @map("updated_at") @db.Timestamptz(6)
+
+  player      Player            @relation(fields: [playerId], references: [id], onDelete: Restrict)
+  completions QuestCompletion[]
+
+  @@unique([playerId, slug])
+  @@index([playerId, isLocked], map: "quests_player_idx")
+  @@map("quests")
+}
+
+model QuestCompletion {
+  id          BigInt   @id @default(autoincrement())
+  playerId    String   @map("player_id") @db.Uuid
+  questId     String   @map("quest_id") @db.Uuid
+  completedOn DateTime @map("completed_on") @db.Date
+  xpAwarded   Int      @default(0) @map("xp_awarded")
+  goldAwarded Int      @default(0) @map("gold_awarded")
+  createdAt   DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  player Player @relation(fields: [playerId], references: [id], onDelete: Cascade)
+  quest  Quest  @relation(fields: [questId], references: [id], onDelete: Cascade)
+
+  @@unique([questId, completedOn])
+  @@index([playerId, completedOn], map: "quest_completions_day_idx")
+  @@map("quest_completions")
+}
+
+model FactWarning {
+  id        Int       @id @default(autoincrement())
+  category  String
+  fact      String
+  source    String
+  sort      Int       @default(0)
+  penalties Penalty[]
+
+  @@unique([category, sort])
+  @@map("fact_warnings")
+}
+
+model Penalty {
+  id            String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  playerId      String    @map("player_id") @db.Uuid
+  category      String
+  reason        String
+  task          String
+  factWarningId Int?      @map("fact_warning_id")
+  hpLoss        Int       @default(20) @map("hp_loss")
+  auto          Boolean   @default(false)
+  createdAt     DateTime  @default(now()) @map("created_at") @db.Timestamptz(6)
+  paidAt        DateTime? @map("paid_at") @db.Timestamptz(6)
+
+  player      Player       @relation(fields: [playerId], references: [id], onDelete: Cascade)
+  factWarning FactWarning? @relation(fields: [factWarningId], references: [id], onDelete: SetNull)
+
+  @@map("penalties")
+}
+
+model DopamineItem {
+  id          String     @id
+  title       String
+  costGold    Int        @map("cost_gold")
+  passMinutes Int?       @map("pass_minutes")
+  description String     @default("")
+  sort        Int        @default(0)
+  active      Boolean    @default(true)
+  purchases   Purchase[]
+
+  @@map("dopamine_items")
+}
+
+model Purchase {
+  id          String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  playerId    String    @map("player_id") @db.Uuid
+  itemId      String    @map("item_id")
+  costGold    Int       @map("cost_gold")
+  purchasedAt DateTime  @default(now()) @map("purchased_at") @db.Timestamptz(6)
+  expiresAt   DateTime? @map("expires_at") @db.Timestamptz(6)
+
+  player Player       @relation(fields: [playerId], references: [id], onDelete: Cascade)
+  item   DopamineItem @relation(fields: [itemId], references: [id])
+
+  @@index([playerId, purchasedAt(sort: Desc)], map: "purchases_player_idx")
+  @@map("purchases")
+}
+
+model MotivationMedia {
+  id          String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  playerId    String   @map("player_id") @db.Uuid
+  title       String
+  kind        String
+  url         String?
+  youtubeId   String?  @map("youtube_id")
+  synthPreset String?  @map("synth_preset")
+  storagePath String?  @map("storage_path")
+  isBuiltin   Boolean  @default(false) @map("is_builtin")
+  createdAt   DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  player Player @relation(fields: [playerId], references: [id], onDelete: Cascade)
+
+  @@index([playerId, createdAt], map: "motivation_media_player_idx")
+  @@map("motivation_media")
+}
+
+model WorldDestination {
+  id         String  @id
+  name       String
+  plan       String
+  estCostNpr Decimal @map("est_cost_npr") @db.Decimal(14, 2)
+  sort       Int     @default(0)
+
+  @@map("world_destinations")
+}
+
+model TravelDeposit {
+  id          String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  playerId    String   @map("player_id") @db.Uuid
+  amountNpr   Decimal  @map("amount_npr") @db.Decimal(14, 2)
+  note        String   @default("")
+  depositedAt DateTime @default(now()) @map("deposited_at") @db.Timestamptz(6)
+
+  player Player @relation(fields: [playerId], references: [id], onDelete: Cascade)
+
+  @@index([playerId, depositedAt(sort: Desc)], map: "travel_deposits_player_idx")
+  @@map("travel_deposits")
+}
